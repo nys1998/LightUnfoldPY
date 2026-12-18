@@ -1,6 +1,6 @@
 import numpy as np
 from ParseQE import Bands
-
+import sys 
 def Generate_kpts_from_path(paths,weights):
     '''
     Generate primitive cell kpoints from a provided kpaths and weights
@@ -23,16 +23,8 @@ def Generate_kpts_from_path(paths,weights):
                 kpc.append(paths[i]+d*(j+1))
     return kpc
 
-# path = [[0,-1/2,0], [0,0,0],[1/3,-2/3,0]] 
-# # Number of k-points in each path segments. or, one single number if they are same.
-# weights = [10,10]
-# pc = Generate_kpts_from_path(paths=path,weights=weights)
-# for i in pc:
-#     print(i)
-# print('len: ',len(pc))
-# pass
 
-def is_round(A, prec=1e-14):
+def is_round(A, prec=1e-8):
     """
     Modified from irrep 
 
@@ -61,6 +53,24 @@ def matvec(mat,vec):
     for i in vec:
         out.append(mat.dot(i))
     return np.array(out)
+
+
+def Generate_Klist_sc(klist_pc,tr_mat):
+    '''
+    Generate (unique) Supercell K-points from primitive-cell k-points
+    Also include the mapping of k -> K points
+
+    return K points, mapping
+     '''
+    KList = matvec(tr_mat, klist_pc) % 1.0
+    return np.unique(KList,axis=0,)
+
+def Print_kpt(klist,name):
+    with open(name,'w') as f:
+        f.write('K_POINTS {crystal}\n')
+        f.write(f'{len(klist)}\n')
+        for i in klist:
+            f.write(f'{i[0]:.8f} {i[1]:.8f} {i[2]:.8f} 1\n')
 
 class Unfold:
     def __init__(self, prefix, tr_mat, klist_pc, outdir = './tmp',band_ordered=False):
@@ -97,39 +107,75 @@ class Unfold:
         assert np.shape(sec_map)[0] == np.shape(self.KList_sc)[0]
         return sec_map
     
-    def Compute_Spectral_k(self, k_pc, ik):
-        WF, G = self.Bands.load_WF(ik=ik)
-        inv_tr_mat = np.linalg.inv(self.tr_mat)
-        mask = np.where(is_round(matvec(inv_tr_mat,G)+k_pc-matvec(inv_tr_mat,self.KList_sc[ik-1])))[0]
-        print(k_pc,ik,mask.shape)
-        return np.sum(np.abs(WF[:,mask])**2, axis=1)
+    # def Compute_Spectral_k(self, k_pc, ik,updw=''):
+    #     WF, G = self.Bands.load_WF(ik=ik,updw=updw)
+    #     inv_tr_mat = np.linalg.inv(self.tr_mat)
+    #     mask = np.where(is_round(matvec(inv_tr_mat,G)+k_pc-matvec(inv_tr_mat,self.KList_sc[ik-1])))[0]
+    #     print(k_pc,ik,mask.shape)
+    #     return np.sum(np.abs(WF[:,mask])**2, axis=1)
+    
+    def Compute_Spectral_k(self, k_pc, ik, updw=''):
+        WF, G = self.Bands.load_WF(ik=ik, updw=updw)
+        G    = np.asarray(G, dtype=float)                 # integer Miller, cast
+        tr   = np.asarray(self.tr_mat, dtype=float)
+        inv_tr = np.linalg.inv(tr)                        # NOTE: matvec transposes internally
+        K_sc = np.asarray(self.KList_sc[ik-1], dtype=float)
+        k_pc = np.asarray(k_pc, dtype=float)
+
+        # (K_sc + G) @ M^{-T}  -  k_pc   must be integer
+        test = matvec(inv_tr, K_sc + G) - k_pc
+        mask = np.where(np.linalg.norm(test - np.round(test), axis=1) < 1e-6)[0]
+        print(f"ik={ik} k={k_pc} nG={len(G)} mask={len(mask)}")
+        return np.sum(np.abs(WF[:, mask])**2, axis=1)
     
     def do(self,band_ordered=False):
-        weight = []
-        energy = []
-        temp = np.linalg.norm(matvec(self.Bands.reclat.T,klist_pc-np.roll(klist_pc,shift=-1,axis=0)),axis=1)
+        temp = np.linalg.norm(matvec(self.Bands.reclat.T,self.klist_pc-np.roll(self.klist_pc,shift=-1,axis=0)),axis=1)
         kline = [(0 + np.sum(temp[:m])) for m in range(0,len(temp))]
-        for ind, k in enumerate(klist_pc):
-            ik =self.kK_map[ind]+1
-            energy.append(self.Bands.load_energy(ik))
-            weight.append(self.Compute_Spectral_k(k_pc=k,ik=ik))
+        
+        if self.Bands.lsda == False:
+            weight = []
+            energy = []
+            for ind, k in enumerate(self.klist_pc):
+                ik =self.kK_map[ind]+1
+                energy.append(self.Bands.load_energy(ik))
+                weight.append(self.Compute_Spectral_k(k_pc=k,ik=ik))
+            self.write_band(kline,energy,weight,band_ordered=band_ordered)
+        else:
+            weight_up = []
+            weight_dw = []
+            energy_up = []
+            energy_dw = []
+            for ind, k in enumerate(self.klist_pc):
+                ik =self.kK_map[ind]+1
+                temp_up = []
+                temp_dw = []
+                for i, E in enumerate(self.Bands.load_energy(ik)):
+                    if i % 2 == 0:
+                        temp_up.append(E)
+                    else:
+                        temp_dw.append(E)
+                energy_up.append(temp_up)
+                energy_dw.append(temp_dw)
+                weight_up.append(self.Compute_Spectral_k(k_pc=k,ik=ik,updw='up'))
+                weight_dw.append(self.Compute_Spectral_k(k_pc=k,ik=ik,updw='dw'))
+            self.write_band(kline,energy_up,weight_up,band_ordered=band_ordered,name='unfolded_up.dat')
+            self.write_band(kline,energy_dw,weight_dw,band_ordered=band_ordered,name='unfolded_dw.dat')
+        
+
+    def write_band(self,kline, energy,weight,band_ordered=False,name= 'unfolded_bands.dat'):
         if band_ordered== True:
-            with open('unfolded_bandstructure_bo.dat','w') as f:
+            with open(name,'w') as f:
                 f.write('ik\tkpt(A^-1)\tEnergy(eV)\tWeight\n')
                 for j in range(self.Bands.nbnd):
                     for i in range(len(kline)):
                         f.write(f'{i+1}\t{kline[i]:.6f}\t{energy[i][j]:.6f}\t{weight[i][j]:.6f}\n')
                     f.write('\n')
         else:
-            with open('unfolded_bandstructure.dat','w') as f:
+            with open(name,'w') as f:
                 f.write('ik\tkpt(A^-1)\tEnergy(eV)\tWeight\n')
                 for i in range(len(kline)):
                     for j in range(self.Bands.nbnd):
                         f.write(f'{i+1}\t{kline[i]:.6f}\t{energy[i][j]:.6f}\t{weight[i][j]:.6f}\n')
-
-            # TODO: Write data in band-by-band also,     make it a standalone function???
-            # TODO: Consider making plots??
-            # TODO: Projection??
 
     def band_connect(self,n,m):
         band_n=self.Bands.load_WF(ik=n)
@@ -140,39 +186,28 @@ class Unfold:
             nG = band_n[1].shape[0]
         return np.sum(np.abs(matvec(band_m[0][:][:nG],band_n[0][0][:nG]))**2, axis=1)
 
+       
+tr_mat =[[0,0,-1],[-1,0,1],[-1,3,-1]]
+path = [
+    [0.0,   0.0,   0.0  ],  # G (Γ)
+    [0.5,   0.0,   0.5  ],  # X
+    [0.5,   0.25,  0.75 ],  # W
+    [0.5,   0.5,   0.5  ],  # L
+    [0.0,   0.0,   0.0  ],  # G (Γ)
+    [0.375, 0.375, 0.75 ]   # K
+]
+# Segment lengths (in 2π/a): G-X (1.00), X-W (0.50), W-L (0.71), L-G (0.87), G-K (1.06)
+weights = [20, 10, 14, 25, 21]
+pc = Generate_kpts_from_path(paths=path,weights=weights)
+Print_kpt(pc,name='kpt_pc')
+print("Primitive cell KPaths written to kpt_pc")
 
+sc = Generate_Klist_sc(pc,tr_mat)
+Print_kpt(sc,name='kpt_sc')
+print("Primitive cell KPaths written to kpt_sc")
 
-
-        
-
-tr_mat = np.diag([2,2,1])
-tr_mat = [[19,8,0],[-1,3,0],[0,0,1]]
-klist_pc = np.loadtxt('kpt_pc.txt',dtype=float)
-klist_pc = [[0,0.5,0],[1/3,1/3,0]]
-test = Unfold(prefix='g_nc',tr_mat=tr_mat,klist_pc=klist_pc,band_ordered=False)
-pass
-# print(test.Bands.load_energy(10))
-# print(test.Compute_Spectral_k(klist_pc[10],ik=1))
-
-# # k-path: L-G-X-U,K-G. If the segmant is skipped, put a None between nodes.
-# PC_BZ_path = [[0,-1/2,0], [0,0,0],[1/3,-2/3,0]] 
-# # Number of k-points in each path segments. or, one single number if they are same.
-# npoints_per_path_seg = (10,10) 
-# # Labels of special k-points: list or string. e.g ['L','G','X','U','K','G'] or 'LGXUKG'
-# special_k_points = "MGK"
-
-
-# weight, mill = np.sum(np.real(np.multiply(WF,WF.conjugate())),axis=1)
-
-
-# kpt_pc = np.loadtxt('kpt_pc.txt',dtype='float')
-# kpt = 2 * kpt_pc
-
-
-# kpt = kpt % 1.0
-# K,map = np.unique(kpt,axis=0,return_inverse=True)
-
-# print(kpt)
-# print()
-# print(map)
+RUN = (len(sys.argv)>1)
+if RUN:
+    band = Unfold('SnTe',tr_mat=tr_mat,klist_pc=pc,band_ordered=True)
+#test = Unfold(prefix='g_nc',tr_mat=tr_mat,klist_pc=klist_pc,band_ordered=False)
 
